@@ -36,3 +36,39 @@ function updateBackground() {
 }
 
 backgroundSlider.addEventListener('input', updateBackground);
+
+const fullscreenToggle = document.querySelector('#fullscreen-toggle');
+const profile = document.querySelector('#profile');
+const fullscreenTarget = document.documentElement;
+let fullscreenChanging = false;
+
+function setFullscreenView(active) {
+  profile.hidden = active;
+  fullscreenToggle.setAttribute('aria-pressed', String(active));
+  fullscreenToggle.title = active ? '전체화면 종료' : '전체화면';
+}
+
+fullscreenToggle.addEventListener('click', async () => {
+  if (fullscreenChanging) return;
+
+  const active = !profile.hidden;
+  setFullscreenView(active);
+
+  fullscreenChanging = true;
+  try {
+    if (active && document.fullscreenEnabled && !document.fullscreenElement) {
+      await fullscreenTarget.requestFullscreen();
+    } else if (!active && document.fullscreenElement === fullscreenTarget) {
+      await document.exitFullscreen();
+    }
+  } catch {
+    // Keep the profile hidden if entry is blocked or the page is still fullscreen.
+    if (document.fullscreenElement === fullscreenTarget) setFullscreenView(true);
+  } finally {
+    fullscreenChanging = false;
+  }
+});
+
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) setFullscreenView(false);
+});

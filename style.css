@@ -41,12 +41,15 @@ body {
   top: max(20px, env(safe-area-inset-top));
   right: max(20px, env(safe-area-inset-right));
   display: flex;
+  max-width: calc(100% - max(20px, env(safe-area-inset-left)) - max(20px, env(safe-area-inset-right)));
   align-items: center;
   gap: 10px;
 }
 
-.mode-toggle {
+.mode-toggle,
+.fullscreen-toggle {
   display: grid;
+  flex: none;
   width: 46px;
   height: 46px;
   padding: 0;
@@ -59,16 +62,19 @@ body {
   transition: background 180ms ease, border-color 180ms ease, transform 180ms ease;
 }
 
-.mode-toggle:hover {
+.mode-toggle:hover,
+.fullscreen-toggle:hover {
   border-color: #888;
   background: #242424;
 }
 
-.mode-toggle:active {
+.mode-toggle:active,
+.fullscreen-toggle:active {
   transform: scale(0.94);
 }
 
-.mode-toggle:focus-visible {
+.mode-toggle:focus-visible,
+.fullscreen-toggle:focus-visible {
   outline: 2px solid #fff;
   outline-offset: 3px;
 }
@@ -99,6 +105,11 @@ body {
 
 [data-scene="ocean"] .mode-icon-dots {
   display: block;
+}
+
+.fullscreen-toggle[aria-pressed="false"] .fullscreen-icon-exit,
+.fullscreen-toggle[aria-pressed="true"] .fullscreen-icon-enter {
+  display: none;
 }
 
 /* Keep the name and icons legible over moving water and equalizer bars. */
@@ -282,6 +293,7 @@ body {
 
 .background-picker input {
   width: clamp(100px, 28vw, 180px);
+  min-width: 0;
   height: 28px;
   margin: 0;
   appearance: none;
@@ -352,6 +364,10 @@ button {
   justify-content: center;
 }
 
+.profile[hidden] {
+  display: none;
+}
+
 h1 {
   margin: 0;
   color: var(--page-foreground);
@@ -420,7 +436,7 @@ h1 {
 /* On narrow screens the player takes the color slider's place while open. */
 @media (max-width: 640px) {
   .music[data-open] {
-    width: min(320px, 100vw - 96px);
+    width: min(320px, 100vw - 152px);
   }
 
   .music-open .background-picker {
