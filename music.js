@@ -165,8 +165,9 @@
 
   const MANIFEST = 'music/tracks.json';
   const EMPTY_TITLE = '음원 파일을 열어 보세요';
+  const UNPLAYABLE = '이 음원은 재생할 수 없어요.';
 
-  const playlist = []; // { title, url }
+  const playlist = []; // { title, url, file?, converting?, converted?, broken? }
   let index = 0;       // track shown in the player
   let loaded = -1;     // track the audio element currently holds
   let wanted = false;  // the visitor asked for playback
@@ -230,6 +231,18 @@
     const track = playlist[index];
     if (!track) return;
     connectAnalysis();
+    if (track.converting) {
+      // The conversion starts the track itself once it is done.
+      wanted = true;
+      sync();
+      return;
+    }
+    if (track.broken) {
+      wanted = false;
+      sync();
+      say(UNPLAYABLE, 5000);
+      return;
+    }
     if (loaded !== index) {
       loaded = index;
       // Other origins must opt in via CORS, or the analyser would silence them.
@@ -242,8 +255,13 @@
     sync();
     say('');
     audio.play().catch(error => {
-      // AbortError only means another track or a pause took over.
+      // AbortError only means another track or a pause took over, and a
+      // track being converted is started again once it is ready.
+      // A format the browser cannot play also fires an error event, which
+      // converts the track; Firefox rejects play() before that event.
       if (error && error.name === 'AbortError') return;
+      if (track.converting) return;
+      if (error && error.name === 'NotSupportedError' && !track.converted) return;
       wanted = false;
       sync();
     });
@@ -263,11 +281,45 @@
 
   // Pickers often report no MIME type (FLAC and Opus on iOS and Android in
   // particular), so the extension decides when the type is missing.
-  const AUDIO_EXTENSIONS = /\.(mp3|m4a|m4b|aac|flac|wav|wave|ogg|oga|opus|weba|webm|mp4|aiff?|caf)$/i;
+  const AUDIO_TYPES = {
+    mp3: 'audio/mpeg', mp2: 'audio/mpeg', mpga: 'audio/mpeg',
+    m4a: 'audio/mp4', m4b: 'audio/mp4', m4r: 'audio/mp4', m4p: 'audio/mp4', alac: 'audio/mp4',
+    mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', '3gp': 'audio/3gpp', '3g2': 'audio/3gpp2',
+    aac: 'audio/aac', adts: 'audio/aac',
+    flac: 'audio/flac',
+    wav: 'audio/wav', wave: 'audio/wav', bwf: 'audio/wav', w64: 'audio/wav', rf64: 'audio/wav',
+    ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', spx: 'audio/ogg',
+    weba: 'audio/webm', webm: 'audio/webm', mka: 'audio/x-matroska', mkv: 'video/x-matroska',
+    aif: 'audio/aiff', aiff: 'audio/aiff', aifc: 'audio/aiff',
+    caf: 'audio/x-caf',
+    amr: 'audio/amr', awb: 'audio/amr-wb',
+    au: 'audio/basic', snd: 'audio/basic',
+    ac3: 'audio/ac3', eac3: 'audio/eac3', dts: 'audio/vnd.dts',
+    wma: 'audio/x-ms-wma', wmv: 'video/x-ms-wmv', asf: 'video/x-ms-asf',
+    ape: 'audio/x-ape', wv: 'audio/x-wavpack', tta: 'audio/x-tta', tak: 'audio/x-tak',
+    mpc: 'audio/x-musepack', dsf: 'audio/x-dsf', dff: 'audio/x-dff',
+    ra: 'audio/x-realaudio', rm: 'audio/x-pn-realaudio', voc: 'audio/x-voc',
+    avi: 'video/x-msvideo', flv: 'video/x-flv', ts: 'video/mp2t', mts: 'video/mp2t',
+  };
+  const GENERIC_TYPES = /^(application\/octet-stream|binary\/octet-stream|application\/x-unknown)?$/i;
+
+  function extensionOf(name) {
+    const match = /\.([^.\\/]+)$/.exec(name);
+    return match ? match[1].toLowerCase() : '';
+  }
+
   function isAudioFile(file) {
-    if (file.type.startsWith('audio/')) return true;
-    if (file.type && !file.type.startsWith('video/') && !file.type.startsWith('application/octet-stream')) return false;
-    return AUDIO_EXTENSIONS.test(file.name);
+    if (/^(audio|video)\//i.test(file.type)) return true;
+    if (!GENERIC_TYPES.test(file.type) && !/^application\/(ogg|vnd\.rn-realmedia)/i.test(file.type)) return false;
+    return Object.prototype.hasOwnProperty.call(AUDIO_TYPES, extensionOf(file.name));
+  }
+
+  // Safari cannot play a blob URL whose blob has no type, so the file gets one.
+  function typedFile(file) {
+    const ext = extensionOf(file.name);
+    const type = (Object.prototype.hasOwnProperty.call(AUDIO_TYPES, ext) && AUDIO_TYPES[ext])
+      || (GENERIC_TYPES.test(file.type) ? '' : file.type);
+    return type && type !== file.type ? file.slice(0, file.size, type) : file;
   }
 
   function addFiles(files) {
@@ -278,12 +330,167 @@
         skipped++;
         continue;
       }
-      playlist.push({ title: titleFromName(file.name), url: URL.createObjectURL(file) });
+      playlist.push({ title: titleFromName(file.name), url: URL.createObjectURL(typedFile(file)), file });
     }
     if (skipped) say(skipped === files.length ? '음원 파일이 아니에요.' : '음원이 아닌 파일은 건너뛰었어요.', 5000);
     if (playlist.length === first) return;
     select(first);
     play();
+  }
+
+  // ---------------------------------------------------------------- conversion
+
+  // When the browser cannot play a file itself, it is turned into plain PCM
+  // WAV, which every browser plays: first with the browser's own decoder,
+  // then, for codecs the browser lacks (ALAC, AIFF, WMA, APE, WavPack, DSD…),
+  // with ffmpeg compiled to WebAssembly, downloaded only when first needed.
+  const FFMPEG_CORE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core';
+
+  function playbackRate() {
+    return analysis ? analysis.context.sampleRate : 48000;
+  }
+
+  function encodeWav(buffer) {
+    const channels = buffer.numberOfChannels;
+    const frames = buffer.length;
+    const bytes = frames * channels * 2;
+    const view = new DataView(new ArrayBuffer(44 + bytes));
+    const text = (offset, value) => {
+      for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
+    };
+    text(0, 'RIFF');
+    view.setUint32(4, 36 + bytes, true);
+    text(8, 'WAVE');
+    text(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // integer PCM
+    view.setUint16(22, channels, true);
+    view.setUint32(24, buffer.sampleRate, true);
+    view.setUint32(28, buffer.sampleRate * channels * 2, true);
+    view.setUint16(32, channels * 2, true);
+    view.setUint16(34, 16, true);
+    text(36, 'data');
+    view.setUint32(40, bytes, true);
+    const data = [];
+    for (let channel = 0; channel < channels; channel++) data.push(buffer.getChannelData(channel));
+    let offset = 44;
+    for (let frame = 0; frame < frames; frame++) {
+      for (let channel = 0; channel < channels; channel++) {
+        const sample = Math.max(-1, Math.min(1, data[channel][frame]));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+        offset += 2;
+      }
+    }
+    return new Blob([view.buffer], { type: 'audio/wav' });
+  }
+
+  async function decodeWithBrowser(bytes) {
+    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const context = analysis ? analysis.context : new Offline(2, 1, playbackRate());
+    const buffer = await new Promise((resolve, reject) => {
+      // Older Safari only has the callback form and returns nothing.
+      const promise = context.decodeAudioData(bytes, resolve, reject);
+      if (promise && promise.catch) promise.catch(reject);
+    });
+    if (!buffer || !buffer.length) throw new Error('empty');
+    return encodeWav(buffer);
+  }
+
+  // Runs in a worker so a long conversion does not freeze the page.
+  const FFMPEG_WORKER = `
+    let core = null;
+    self.onmessage = async ({ data }) => {
+      try {
+        if (!core) {
+          importScripts(data.core + '.js');
+          const urls = btoa(JSON.stringify({ wasmURL: data.core + '.wasm', workerURL: '' }));
+          core = await self.createFFmpegCore({ mainScriptUrlOrBlob: data.core + '.js#' + urls });
+        }
+        core.FS.writeFile('input', new Uint8Array(data.input));
+        core.exec('-i', 'input', '-map', '0:a:0', '-vn', '-sn', '-dn',
+          '-c:a', 'pcm_s16le', '-ar', String(data.rate), '-f', 'wav', 'output.wav');
+        const ok = core.ret === 0;
+        core.reset();
+        try { core.FS.unlink('input'); } catch (error) {}
+        if (!ok) throw new Error('ffmpeg could not decode the file');
+        const output = core.FS.readFile('output.wav');
+        core.FS.unlink('output.wav');
+        self.postMessage({ output }, [output.buffer]);
+      } catch (error) {
+        self.postMessage({ error: String(error && error.message || error) });
+      }
+    };
+  `;
+
+  let ffmpegWorker = null;
+  let ffmpegQueue = Promise.resolve();
+
+  function decodeWithFFmpeg(bytes) {
+    const job = ffmpegQueue.then(() => new Promise((resolve, reject) => {
+      if (!ffmpegWorker) {
+        const url = URL.createObjectURL(new Blob([FFMPEG_WORKER], { type: 'text/javascript' }));
+        ffmpegWorker = new Worker(url);
+        URL.revokeObjectURL(url);
+      }
+      const worker = ffmpegWorker;
+      const done = () => {
+        worker.onmessage = null;
+        worker.onerror = null;
+      };
+      worker.onmessage = ({ data }) => {
+        done();
+        if (data.error) reject(new Error(data.error));
+        else resolve(new Blob([data.output], { type: 'audio/wav' }));
+      };
+      worker.onerror = event => {
+        // A crashed worker (out of memory, failed download) starts over next time.
+        done();
+        event.preventDefault();
+        worker.terminate();
+        if (ffmpegWorker === worker) ffmpegWorker = null;
+        reject(new Error(event.message || 'ffmpeg worker failed'));
+      };
+      worker.postMessage({ core: FFMPEG_CORE, input: bytes, rate: playbackRate() }, [bytes]);
+    }));
+    ffmpegQueue = job.catch(() => {});
+    return job;
+  }
+
+  async function sourceOf(track) {
+    if (track.file) return track.file;
+    const response = await fetch(track.url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.blob();
+  }
+
+  async function convert(track) {
+    track.converting = true;
+    say('이 형식은 변환해서 재생할게요…');
+    try {
+      const source = await sourceOf(track);
+      let wav = null;
+      try {
+        wav = await decodeWithBrowser(await source.arrayBuffer());
+      } catch (error) {
+        say(ffmpegWorker ? '변환하는 중이에요…' : '변환 도구를 불러오는 중이에요… (처음 한 번, 약 30MB)');
+        wav = await decodeWithFFmpeg(await source.arrayBuffer());
+      }
+      if (track.url.startsWith('blob:')) URL.revokeObjectURL(track.url);
+      track.url = URL.createObjectURL(wav);
+      track.converted = true;
+      say('');
+    } catch (error) {
+      track.broken = true;
+    }
+    track.converting = false;
+    if (playlist[index] !== track) return;
+    if (track.broken) {
+      wanted = false;
+      sync();
+      say(UNPLAYABLE, 5000);
+    } else if (wanted) {
+      play();
+    }
   }
 
   audio.addEventListener('ended', () => {
@@ -310,10 +517,15 @@
 
   audio.addEventListener('error', () => {
     if (loaded < 0) return;
+    const track = playlist[loaded];
     loaded = -1;
+    if (track && !track.converted) {
+      convert(track);
+      return;
+    }
     wanted = false;
     sync();
-    say('이 음원은 재생할 수 없어요.', 5000);
+    say(UNPLAYABLE, 5000);
   });
 
   // ---------------------------------------------------------------- interface
